@@ -313,7 +313,7 @@ if st.session_state.violations:
         st.dataframe(df, width="stretch")
     except Exception:
         st.dataframe(df, use_container_width=True)
-    st.download_button("⬇️ Download log (CSV)", df.to_csv(index=False).encode(),
+        st.download_button("⬇️ Download log (CSV)", df.to_csv(index=False).encode(),
                        "violations_log.csv", "text/csv")
                   render_gallery(gallery_ph, violations)
                 prev_y[tid] = y2
