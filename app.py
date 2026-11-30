@@ -1,6 +1,8 @@
 import os
-import threading
+import shutil
+import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime
 
@@ -9,6 +11,14 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from ultralytics import YOLO
+
+try:
+    import av
+    from streamlit_webrtc import webrtc_streamer, VideoProcessorBase
+    WEBRTC_OK = True
+except Exception:
+    WEBRTC_OK = False
+    VideoProcessorBase = object
 
 # ----------------------------------------------------------------------------
 # Paths / constants
@@ -24,18 +34,17 @@ FALLBACK_DEMO = "demo_video.mp4"
 
 SRC_RED_DEMO = "Demo: Red Light Crossing"
 SRC_HELMET_DEMO = "Demo: Helmet Detection"
-SRC_LIVE = "Live camera / stream"
+SRC_LIVE = "Live camera (browser webcam)"
 SRC_UPLOAD = "Upload a video"
 SOURCES = [SRC_RED_DEMO, SRC_HELMET_DEMO, SRC_LIVE, SRC_UPLOAD]
 
 MODE_RED = "Red Light Violation"
 MODE_HELMET = "Helmet Violation"
 
-# COCO ids used by yolov8n
 BICYCLE, CAR, MOTORCYCLE, BUS, TRUCK, TRAFFIC_LIGHT = 1, 2, 3, 5, 7, 9
 VEHICLE_IDS = [BICYCLE, CAR, MOTORCYCLE, BUS, TRUCK]
 
-MAX_DISPLAY_WIDTH = 800
+MAX_WIDTH = 960
 
 st.set_page_config(page_title="Smart Traffic Violation Detection", layout="wide")
 
@@ -56,56 +65,8 @@ def load_helmet_model():
 
 
 def reset_tracker(model):
-    """Start every run with a fresh ByteTrack state."""
     if getattr(model, "predictor", None) is not None:
         model.predictor = None
-
-
-# ----------------------------------------------------------------------------
-# Live-camera reader: always keeps only the newest frame (no lag build-up)
-# ----------------------------------------------------------------------------
-class LatestFrameReader:
-    def __init__(self, cap):
-        self.cap = cap
-        self.frame = None
-        self.lock = threading.Lock()
-        self.stopped = False
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def _run(self):
-        while not self.stopped:
-            ok, f = self.cap.read()
-            if not ok:
-                time.sleep(0.05)
-                continue
-            with self.lock:
-                self.frame = f
-
-    def read(self):
-        with self.lock:
-            f, self.frame = self.frame, None
-        return f
-
-    def stop(self):
-        self.stopped = True
-        self.thread.join(timeout=1.0)
-
-
-def open_live(src_text):
-    src_text = src_text.strip()
-    if src_text.isdigit():
-        idx = int(src_text)
-        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(idx)
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(idx)
-    else:
-        cap = cv2.VideoCapture(src_text)
-    try:
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    except Exception:
-        pass
-    return cap
 
 
 # ----------------------------------------------------------------------------
@@ -119,8 +80,15 @@ def demo_path(name):
     return p if os.path.exists(p) else None
 
 
+def fit(frame):
+    h, w = frame.shape[:2]
+    if w > MAX_WIDTH:
+        s = MAX_WIDTH / w
+        frame = cv2.resize(frame, (MAX_WIDTH, int(h * s)))
+    return frame
+
+
 def classify_light(crop_bgr):
-    """Return 'RED', 'GREEN', 'YELLOW' or None from a traffic-light crop."""
     if crop_bgr is None or crop_bgr.size == 0:
         return None
     hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
@@ -134,22 +102,10 @@ def classify_light(crop_bgr):
     return best if counts[best] >= 6 else None
 
 
-def get_signal(mode, light_boxes, frame, t_sec, red_secs, green_secs, last_signal):
-    if mode == "Always RED":
-        return "RED"
-    if mode == "Cycle":
-        return "RED" if (t_sec % (red_secs + green_secs)) < red_secs else "GREEN"
-    votes = []
-    for (x1, y1, x2, y2) in light_boxes:
-        c = classify_light(frame[max(y1, 0):max(y2, 0), max(x1, 0):max(x2, 0)])
-        if c:
-            votes.append(c)
-    if not votes:
-        return last_signal
-    for s in ("RED", "YELLOW"):
-        if s in votes:
-            return s
-    return "GREEN"
+def put_label(img, text, x, y, color):
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+    cv2.rectangle(img, (x, y - th - 8), (x + tw + 6, y), color, -1)
+    cv2.putText(img, text, (x + 3, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
 
 def save_violation(frame_bgr, vtype, track_id, extra=""):
@@ -165,7 +121,8 @@ def save_violation(frame_bgr, vtype, track_id, extra=""):
         "image": fname,
     }
     pd.DataFrame([row]).to_csv(LOG_CSV, mode="a", header=not os.path.exists(LOG_CSV), index=False)
-    return row, path
+    row["path"] = path
+    return row
 
 
 def render_gallery(container, violations):
@@ -182,10 +139,228 @@ def render_gallery(container, violations):
                          use_container_width=True)
 
 
-def put_label(img, text, x, y, color):
-    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-    cv2.rectangle(img, (x, y - th - 8), (x + tw + 6, y), color, -1)
-    cv2.putText(img, text, (x + 3, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+def to_h264(src, dst):
+    """Convert OpenCV output to browser-playable H.264. Returns True on success."""
+    exe = None
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        exe = shutil.which("ffmpeg")
+    if not exe:
+        return False
+    try:
+        subprocess.run([exe, "-y", "-i", src, "-vcodec", "libx264", "-pix_fmt", "yuv420p",
+                        "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart", "-an", dst],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return os.path.exists(dst) and os.path.getsize(dst) > 0
+    except Exception:
+        return False
+
+
+# ----------------------------------------------------------------------------
+# Detection engine (same logic for files and live)
+#   detect()  -> runs the models, updates state, captures violations
+#   draw()    -> cheap, draws the latest state on any frame
+# ----------------------------------------------------------------------------
+class Engine:
+    def __init__(self, mode, vm, hm, conf=0.35, imgsz=480, signal_mode="Auto",
+                 stop_pct=0.60, direction="Downward", red_secs=10, green_secs=10):
+        self.mode, self.vm, self.hm = mode, vm, hm
+        self.conf, self.imgsz = conf, imgsz
+        self.signal_mode, self.stop_pct, self.direction = signal_mode, stop_pct, direction
+        self.red_secs, self.green_secs = red_secs, green_secs
+
+        self.no_ids = []
+        if hm is not None:
+            for cid, name in hm.names.items():
+                n = name.lower()
+                if "without" in n or n.startswith("no") or "no_helmet" in n or "no helmet" in n:
+                    self.no_ids.append(cid)
+
+        self.lock = threading.Lock()
+        self.lights, self.vehicles, self.bikes = [], [], []
+        self.helm_yes, self.helm_no = [], []
+        self.auto_signal = "GREEN"
+        self.flagged, self.prev_bottom = set(), {}
+        self.violations = []
+        reset_tracker(vm)
+
+    # ---- signal -----------------------------------------------------------
+    def current_signal(self, t):
+        if self.signal_mode == "Always RED":
+            return "RED"
+        if self.signal_mode == "Cycle":
+            return "RED" if (t % (self.red_secs + self.green_secs)) < self.red_secs else "GREEN"
+        return self.auto_signal
+
+    # ---- heavy part -------------------------------------------------------
+    def detect(self, frame, t):
+        H, W = frame.shape[:2]
+        new = None
+
+        if self.mode == MODE_RED:
+            res = self.vm.track(frame, persist=True, tracker="bytetrack.yaml",
+                                classes=VEHICLE_IDS + [TRAFFIC_LIGHT], conf=self.conf,
+                                imgsz=self.imgsz, verbose=False)[0]
+            lights, vehicles = [], []
+            if res.boxes is not None and len(res.boxes) > 0:
+                xyxy = res.boxes.xyxy.cpu().numpy().astype(int)
+                clss = res.boxes.cls.cpu().numpy().astype(int)
+                ids = (res.boxes.id.cpu().numpy().astype(int)
+                       if res.boxes.id is not None else [None] * len(clss))
+                for b, c, tid in zip(xyxy, clss, ids):
+                    if c == TRAFFIC_LIGHT:
+                        lights.append(tuple(int(v) for v in b))
+                    else:
+                        vehicles.append((tuple(int(v) for v in b), self.vm.names[c], tid))
+
+            if self.signal_mode == "Auto":
+                votes = []
+                for (x1, y1, x2, y2) in lights:
+                    c = classify_light(frame[max(y1, 0):max(y2, 0), max(x1, 0):max(x2, 0)])
+                    if c:
+                        votes.append(c)
+                if votes:
+                    self.auto_signal = ("RED" if "RED" in votes else
+                                        "YELLOW" if "YELLOW" in votes else "GREEN")
+            signal = self.current_signal(t)
+
+            line_y = int(H * self.stop_pct)
+            for (x1, y1, x2, y2), cname, tid in vehicles:
+                if tid is None:
+                    continue
+                if tid in self.prev_bottom:
+                    pb = self.prev_bottom[tid]
+                    crossed = (pb < line_y <= y2) if self.direction == "Downward" else (pb > line_y >= y2)
+                    if crossed and signal == "RED" and tid not in self.flagged:
+                        self.flagged.add(tid)
+                        new = ("Red Light Crossing", tid, f"signal=RED, class={cname}")
+                self.prev_bottom[tid] = y2
+
+            with self.lock:
+                self.lights, self.vehicles = lights, vehicles
+
+        else:
+            vres = self.vm.track(frame, persist=True, tracker="bytetrack.yaml",
+                                 classes=[MOTORCYCLE], conf=self.conf,
+                                 imgsz=self.imgsz, verbose=False)[0]
+            bikes = []
+            if vres.boxes is not None and len(vres.boxes) > 0:
+                xyxy = vres.boxes.xyxy.cpu().numpy().astype(int)
+                ids = (vres.boxes.id.cpu().numpy().astype(int)
+                       if vres.boxes.id is not None else [None] * len(xyxy))
+                for b, tid in zip(xyxy, ids):
+                    bikes.append((tuple(int(v) for v in b), tid))
+
+            yes, no = [], []
+            hres = self.hm.predict(frame, conf=self.conf, imgsz=self.imgsz, verbose=False)[0]
+            if hres.boxes is not None:
+                for b, c, p in zip(hres.boxes.xyxy.cpu().numpy().astype(int),
+                                   hres.boxes.cls.cpu().numpy().astype(int),
+                                   hres.boxes.conf.cpu().numpy()):
+                    (no if c in self.no_ids else yes).append((tuple(int(v) for v in b), float(p)))
+
+            for (bx1, by1, bx2, by2), tid in bikes:
+                if tid is None or tid in self.flagged:
+                    continue
+                bw, bh = bx2 - bx1, by2 - by1
+                ex1, ex2 = bx1 - int(0.2 * bw), bx2 + int(0.2 * bw)
+                ey1 = by1 - int(0.9 * bh)           # rider's head is above the bike box
+                for (hx1, hy1, hx2, hy2), p in no:
+                    cx, cy = (hx1 + hx2) // 2, (hy1 + hy2) // 2
+                    if ex1 <= cx <= ex2 and ey1 <= cy <= by2:
+                        self.flagged.add(tid)
+                        new = ("No Helmet", tid, f"confidence={p:.2f}")
+                        break
+
+            with self.lock:
+                self.bikes, self.helm_yes, self.helm_no = bikes, yes, no
+
+        if new:
+            vtype, tid, extra = new
+            annotated = self.draw(frame, t)
+            cv2.rectangle(annotated, (0, 0), (W - 1, H - 1), (0, 0, 255), 6)
+            self.violations.append(save_violation(annotated, vtype, tid, extra))
+        return new is not None
+
+    # ---- light part -------------------------------------------------------
+    def draw(self, frame, t):
+        out = frame.copy()
+        H, W = out.shape[:2]
+        with self.lock:
+            lights, vehicles = list(self.lights), list(self.vehicles)
+            bikes = list(self.bikes)
+            yes, no = list(self.helm_yes), list(self.helm_no)
+
+        if self.mode == MODE_RED:
+            signal = self.current_signal(t)
+            line_y = int(H * self.stop_pct)
+            lc = (0, 0, 255) if signal == "RED" else (0, 200, 0)
+            cv2.line(out, (0, line_y), (W, line_y), lc, 3)
+            put_label(out, "STOP LINE", 10, line_y - 6, lc)
+            for (x1, y1, x2, y2) in lights:
+                cv2.rectangle(out, (x1, y1), (x2, y2), (0, 255, 255), 2)
+            for (x1, y1, x2, y2), cname, tid in vehicles:
+                fl = tid in self.flagged
+                col = (0, 0, 255) if fl else (255, 160, 0)
+                cv2.rectangle(out, (x1, y1), (x2, y2), col, 3 if fl else 2)
+                put_label(out, f"{cname} #{tid}" + (" VIOLATION" if fl else ""), x1, max(y1, 20), col)
+            banner = {"RED": (0, 0, 255), "GREEN": (0, 160, 0), "YELLOW": (0, 200, 220)}.get(signal, (90, 90, 90))
+            cv2.rectangle(out, (0, 0), (260, 40), banner, -1)
+            cv2.putText(out, f"SIGNAL: {signal}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+        else:
+            for (x1, y1, x2, y2), p in yes:
+                cv2.rectangle(out, (x1, y1), (x2, y2), (0, 170, 0), 2)
+                put_label(out, f"HELMET {p:.2f}", x1, max(y1, 20), (0, 140, 0))
+            for (x1, y1, x2, y2), p in no:
+                cv2.rectangle(out, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                put_label(out, f"NO HELMET {p:.2f}", x1, max(y1, 20), (0, 0, 255))
+            for (x1, y1, x2, y2), tid in bikes:
+                fl = tid in self.flagged
+                col = (0, 0, 255) if fl else (255, 160, 0)
+                cv2.rectangle(out, (x1, y1), (x2, y2), col, 3 if fl else 2)
+                put_label(out, f"motorcycle #{tid}" + (" VIOLATION" if fl else ""), x1, max(y1, 20), col)
+        return out
+
+
+# ----------------------------------------------------------------------------
+# Live processor (WebRTC): smooth video, detection runs in a background thread
+# ----------------------------------------------------------------------------
+class LiveProcessor(VideoProcessorBase):
+    def __init__(self):
+        self.engine = None
+        self.latest = None
+        self.lock = threading.Lock()
+        self.stop = False
+        self.t0 = time.time()
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    def _worker(self):
+        while not self.stop:
+            with self.lock:
+                f, self.latest = self.latest, None
+            eng = self.engine
+            if f is None or eng is None:
+                time.sleep(0.01)
+                continue
+            try:
+                eng.detect(f, time.time() - self.t0)
+            except Exception:
+                pass
+
+    def recv(self, frame):
+        img = fit(frame.to_ndarray(format="bgr24"))
+        eng = self.engine
+        if eng is not None:
+            with self.lock:
+                self.latest = img.copy()
+            img = eng.draw(img, time.time() - self.t0)
+        return av.VideoFrame.from_ndarray(img, format="bgr24")
+
+    def on_ended(self):
+        self.stop = True
 
 
 # ----------------------------------------------------------------------------
@@ -194,13 +369,13 @@ def put_label(img, text, x, y, color):
 st.title("🚦 Smart Traffic Violation Detection")
 st.caption("YOLOv8 + ByteTrack | Red-light crossing and helmet violation detection")
 
-if "violations" not in st.session_state:
-    st.session_state.violations = []
+for k, v in (("violations", []), ("result_video", None)):
+    if k not in st.session_state:
+        st.session_state[k] = v
 
 with st.sidebar:
     st.header("Video source")
     source = st.radio("Choose source", SOURCES)
-
     if source == SRC_RED_DEMO:
         detect_mode = MODE_RED
         st.info("Detection type: Red Light Violation")
@@ -210,17 +385,13 @@ with st.sidebar:
     else:
         detect_mode = st.radio("Detection type", [MODE_RED, MODE_HELMET])
 
-    live_src = "0"
-    if source == SRC_LIVE:
-        live_src = st.text_input("Camera index or stream URL", "0",
-                                 help="0 = default webcam. Or an RTSP/HTTP URL, e.g. rtsp://user:pass@ip:554/stream")
-
     st.header("Performance")
     conf = st.slider("Confidence", 0.15, 0.90, 0.35, 0.05)
     imgsz = st.select_slider("Inference size (smaller = faster)", options=[320, 416, 480, 640], value=480)
-    helmet_stride = 2
-    if detect_mode == MODE_HELMET:
-        helmet_stride = st.slider("Run helmet model every N frames", 1, 4, 2)
+    stride = 2
+    if source != SRC_LIVE:
+        stride = st.slider("Analyse every Nth frame", 1, 4, 2,
+                           help="Higher = faster analysis. The output video still keeps every frame.")
 
     signal_mode, stop_pct, direction, red_secs, green_secs = "Auto", 0.60, "Downward", 10, 10
     if detect_mode == MODE_RED:
@@ -228,276 +399,174 @@ with st.sidebar:
         signal_mode = st.selectbox("Signal source", ["Auto", "Always RED", "Cycle"],
                                    help="Auto reads the colour of the detected traffic light.")
         stop_pct = st.slider("Stop line position (% of frame height)", 10, 95, 60) / 100
-        direction = st.radio("Vehicles move", ["Downward", "Upward"],
-                             help="Downward = towards the bottom of the frame.")
+        direction = st.radio("Vehicles move", ["Downward", "Upward"])
         if signal_mode == "Cycle":
             red_secs = st.number_input("RED seconds", 2, 60, 10)
             green_secs = st.number_input("GREEN seconds", 2, 60, 10)
 
-# Resolve the source
-video_path, is_live, ready = None, False, True
-if source == SRC_RED_DEMO:
-    video_path = demo_path(RED_DEMO)
-    if video_path is None:
-        st.error(f"Place `{RED_DEMO}` (or `{FALLBACK_DEMO}`) next to app.py.")
-        ready = False
-    else:
-        st.info(f"Using demo video: `{os.path.basename(video_path)}`")
-elif source == SRC_HELMET_DEMO:
-    video_path = demo_path(HELMET_DEMO)
-    if video_path is None:
-        st.error(f"Place `{HELMET_DEMO}` (or `{FALLBACK_DEMO}`) next to app.py.")
-        ready = False
-    else:
-        st.info(f"Using demo video: `{os.path.basename(video_path)}`")
-elif source == SRC_LIVE:
-    is_live = True
-    st.info("Live mode runs until you click Stop or change any setting.")
-else:
-    up = st.file_uploader("Upload traffic video", type=["mp4", "avi", "mov", "mkv"])
-    if up is None:
-        ready = False
-    else:
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(up.name)[1])
-        tmp.write(up.read())
-        tmp.flush()
-        video_path = tmp.name
+vehicle_model = load_vehicle_model()
+helmet_model = load_helmet_model() if detect_mode == MODE_HELMET else None
+if detect_mode == MODE_HELMET and helmet_model is None:
+    st.error("best.pt (helmet model) not found. Run train_helmet.py or place best.pt next to app.py.")
+    st.stop()
 
-c1, c2, _ = st.columns([1, 1, 4])
-start = c1.button("▶ Start Detection", type="primary", disabled=not ready)
-c2.button("⏹ Stop")  # any click reruns the script, which stops the running loop
 
-status_ph = st.empty()
-metrics_ph = st.empty()
-frame_ph = st.empty()
+def make_engine():
+    return Engine(detect_mode, vehicle_model, helmet_model, conf, imgsz, signal_mode,
+                  stop_pct, direction, red_secs, green_secs)
+
+
 gallery_ph = st.empty()
 
-# ----------------------------------------------------------------------------
-# Detection run
-# ----------------------------------------------------------------------------
-if start and ready:
-    vehicle_model = load_vehicle_model()
-    helmet_model = load_helmet_model() if detect_mode == MODE_HELMET else None
-
-    if detect_mode == MODE_HELMET and helmet_model is None:
-        st.error("best.pt (helmet model) not found. Run train_helmet.py or place best.pt next to app.py.")
+# =============================== LIVE MODE ===================================
+if source == SRC_LIVE:
+    if not WEBRTC_OK:
+        st.error("Live mode needs: pip install streamlit-webrtc av")
         st.stop()
-
-    reset_tracker(vehicle_model)
-    st.session_state.violations = []
-    render_gallery(gallery_ph, st.session_state.violations)
-
-    # open source
-    if is_live:
-        cap = open_live(live_src)
+    st.info("Click START, allow camera access, and the live detection appears below.")
+    ctx = webrtc_streamer(
+        key="live-detect",
+        video_processor_factory=LiveProcessor,
+        media_stream_constraints={"video": {"width": {"ideal": 960}}, "audio": False},
+        rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+        async_processing=True,
+    )
+    if ctx.video_processor is not None:
+        proc = ctx.video_processor
+        if proc.engine is None or proc.engine.mode != detect_mode:
+            proc.engine = make_engine()
+        else:  # keep tracking, just refresh the settings
+            e = proc.engine
+            e.conf, e.imgsz, e.signal_mode = conf, imgsz, signal_mode
+            e.stop_pct, e.direction, e.red_secs, e.green_secs = stop_pct, direction, red_secs, green_secs
+        shown = -1
+        while ctx.state.playing:
+            n = len(proc.engine.violations)
+            if n != shown:
+                st.session_state.violations = list(proc.engine.violations)
+                render_gallery(gallery_ph, st.session_state.violations)
+                shown = n
+            time.sleep(0.5)
     else:
+        render_gallery(gallery_ph, st.session_state.violations)
+
+# ============================ DEMO / UPLOAD MODE =============================
+else:
+    video_path, ready = None, True
+    if source == SRC_RED_DEMO:
+        video_path = demo_path(RED_DEMO)
+    elif source == SRC_HELMET_DEMO:
+        video_path = demo_path(HELMET_DEMO)
+    else:
+        up = st.file_uploader("Upload traffic video", type=["mp4", "avi", "mov", "mkv"])
+        if up is not None:
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(up.name)[1])
+            tmp.write(up.read())
+            tmp.flush()
+            video_path = tmp.name
+
+    if video_path is None:
+        ready = False
+        if source != SRC_UPLOAD:
+            want = RED_DEMO if source == SRC_RED_DEMO else HELMET_DEMO
+            st.error(f"Place `{want}` (or `{FALLBACK_DEMO}`) next to app.py.")
+    elif source != SRC_UPLOAD:
+        st.info(f"Using demo video: `{os.path.basename(video_path)}`")
+
+    start = st.button("▶ Analyse & Play", type="primary", disabled=not ready)
+    status_ph = st.empty()
+    progress_ph = st.empty()
+    preview_ph = st.empty()
+    result_ph = st.container()
+
+    if start and ready:
+        engine = make_engine()
+        st.session_state.violations = []
+        st.session_state.result_video = None
+        render_gallery(gallery_ph, [])
+
         cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        st.error("Could not open the video source. Check the file / camera index / stream URL.")
-        st.stop()
+        if not cap.isOpened():
+            st.error("Could not open the video file.")
+            st.stop()
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        if fps < 1 or fps > 120:
+            fps = 25.0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    if fps < 1 or fps > 120:
-        fps = 25.0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if not is_live else 0
-    progress = st.progress(0.0) if total > 0 else None
-    reader = LatestFrameReader(cap) if is_live else None
+        work = tempfile.mkdtemp()
+        raw_path, final_path = os.path.join(work, "raw.mp4"), os.path.join(work, "final.mp4")
+        writer = None
+        progress = progress_ph.progress(0.0)
+        t_start = time.time()
+        idx, shown = 0, 0
 
-    no_helmet_ids = []
-    if helmet_model is not None:
-        for cid, name in helmet_model.names.items():
-            n = name.lower()
-            if "without" in n or n.startswith("no") or "no_helmet" in n or "no helmet" in n:
-                no_helmet_ids.append(cid)
-
-    flagged = set()
-    prev_bottom = {}
-    last_signal = "GREEN"
-    last_helmet = {"no": [], "yes": []}
-    frame_idx = 0          # index of the frame currently shown (file mode)
-    loops = 0
-    wall_start = time.time()
-    last_frame_time = time.time()
-
-    try:
-        while True:
-            # ------------------------- get next frame (real-time) -------------
-            if is_live:
-                frame = reader.read()
-                if frame is None:
-                    if time.time() - last_frame_time > 10:
-                        st.warning("No frames received from the camera/stream for 10 s. Stopped.")
-                        break
-                    time.sleep(0.005)
-                    continue
-                last_frame_time = time.time()
-                t_sec = time.time() - wall_start
-            else:
-                elapsed = time.time() - wall_start
-                target = int(elapsed * fps)
-                if frame_idx > target:
-                    # ahead of the clock -> wait so playback speed is natural
-                    time.sleep(min((frame_idx - target) / fps, 0.1))
-                # behind the clock -> drop frames to catch up
-                ended = False
-                while frame_idx < target - 1:
-                    if not cap.grab():
-                        ended = True
-                        break
-                    frame_idx += 1
-                if ended:
-                    break
+        try:
+            while True:
                 ok, frame = cap.read()
                 if not ok:
                     break
-                frame_idx += 1
-                t_sec = frame_idx / fps
+                frame = fit(frame)
+                if writer is None:
+                    h, w = frame.shape[:2]
+                    writer = cv2.VideoWriter(raw_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+                t = idx / fps
+                if idx % stride == 0:
+                    engine.detect(frame, t)
+                out = engine.draw(frame, t)
+                writer.write(out)
+                idx += 1
 
-            loops += 1
+                if len(engine.violations) != shown:
+                    shown = len(engine.violations)
+                    st.session_state.violations = list(engine.violations)
+                    render_gallery(gallery_ph, st.session_state.violations)
 
-            # --------------------------- resize for speed ---------------------
-            h0, w0 = frame.shape[:2]
-            if w0 > MAX_DISPLAY_WIDTH:
-                scale = MAX_DISPLAY_WIDTH / w0
-                frame = cv2.resize(frame, (MAX_DISPLAY_WIDTH, int(h0 * scale)))
-            H, W = frame.shape[:2]
-            annotated = frame.copy()
-            new_violation = None
+                if idx % 10 == 0:
+                    preview_ph.image(cv2.cvtColor(out, cv2.COLOR_BGR2RGB), channels="RGB",
+                                     output_format="JPEG", use_container_width=True)
+                    speed = idx / max(time.time() - t_start, 1e-6)
+                    if total:
+                        progress.progress(min(idx / total, 1.0))
+                    status_ph.markdown(f"Analysing frame **{idx}/{total or '?'}**  |  {speed:.1f} frames/s  |  "
+                                       f"violations: **{shown}**")
+        finally:
+            cap.release()
+            if writer is not None:
+                writer.release()
 
-            # ------------------------------ RED LIGHT -------------------------
-            if detect_mode == MODE_RED:
-                res = vehicle_model.track(frame, persist=True, tracker="bytetrack.yaml",
-                                          classes=VEHICLE_IDS + [TRAFFIC_LIGHT],
-                                          conf=conf, imgsz=imgsz, verbose=False)[0]
-                light_boxes, vehicles = [], []
-                if res.boxes is not None and len(res.boxes) > 0:
-                    xyxy = res.boxes.xyxy.cpu().numpy().astype(int)
-                    clss = res.boxes.cls.cpu().numpy().astype(int)
-                    ids = (res.boxes.id.cpu().numpy().astype(int)
-                           if res.boxes.id is not None else [None] * len(clss))
-                    for b, c, tid in zip(xyxy, clss, ids):
-                        if c == TRAFFIC_LIGHT:
-                            light_boxes.append(tuple(b))
-                        else:
-                            vehicles.append((tuple(b), c, tid))
+        progress_ph.empty()
+        preview_ph.empty()
 
-                signal = get_signal(signal_mode, light_boxes, frame, t_sec, red_secs, green_secs, last_signal)
-                last_signal = signal
+        if idx == 0 or not os.path.exists(raw_path):
+            st.error("No frames could be read from the video.")
+            st.stop()
 
-                line_y = int(H * stop_pct)
-                line_color = (0, 0, 255) if signal == "RED" else (0, 200, 0)
-                cv2.line(annotated, (0, line_y), (W, line_y), line_color, 3)
-                put_label(annotated, "STOP LINE", 10, line_y - 6, line_color)
+        status_ph.markdown("Encoding video for smooth playback…")
+        playable = final_path if to_h264(raw_path, final_path) else raw_path
+        if playable == raw_path:
+            st.warning("H.264 conversion unavailable (install `imageio-ffmpeg`). "
+                       "The video may not play in the browser; use the download button.")
+        with open(playable, "rb") as f:
+            st.session_state.result_video = f.read()
+        st.session_state.violations = list(engine.violations)
+        status_ph.success(f"Done in {time.time() - t_start:.0f}s. "
+                          f"{len(engine.violations)} violation(s) captured.")
+        shutil.rmtree(work, ignore_errors=True)
 
-                for (x1, y1, x2, y2) in light_boxes:
-                    cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 255), 2)
+    if st.session_state.result_video:
+        with result_ph:
+            st.subheader("Detection result")
+            st.video(st.session_state.result_video, format="video/mp4")
+            st.download_button("⬇ Download annotated video", st.session_state.result_video,
+                               "detection_result.mp4", "video/mp4")
 
-                for (x1, y1, x2, y2), c, tid in vehicles:
-                    bottom = y2
-                    crossed = False
-                    if tid is not None and tid in prev_bottom:
-                        pb = prev_bottom[tid]
-                        crossed = (pb < line_y <= bottom) if direction == "Downward" else (pb > line_y >= bottom)
-                    if tid is not None:
-                        prev_bottom[tid] = bottom
-
-                    is_flagged = tid in flagged
-                    if crossed and signal == "RED" and tid is not None and not is_flagged:
-                        flagged.add(tid)
-                        is_flagged = True
-                        new_violation = ("Red Light Crossing", tid,
-                                         f"signal=RED, class={vehicle_model.names[c]}")
-
-                    color = (0, 0, 255) if is_flagged else (255, 160, 0)
-                    cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3 if is_flagged else 2)
-                    put_label(annotated, f"{vehicle_model.names[c]} #{tid}" + (" VIOLATION" if is_flagged else ""),
-                              x1, max(y1, 20), color)
-
-                banner = {"RED": (0, 0, 255), "GREEN": (0, 160, 0), "YELLOW": (0, 200, 220)}.get(signal, (90, 90, 90))
-                cv2.rectangle(annotated, (0, 0), (260, 40), banner, -1)
-                cv2.putText(annotated, f"SIGNAL: {signal}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9,
-                            (255, 255, 255), 2)
-                status_ph.markdown(f"**Signal:** {signal}  |  **Signal source:** {signal_mode}")
-
-            # ------------------------------- HELMET ---------------------------
-            else:
-                vres = vehicle_model.track(frame, persist=True, tracker="bytetrack.yaml",
-                                           classes=[MOTORCYCLE], conf=conf, imgsz=imgsz, verbose=False)[0]
-                bikes = []
-                if vres.boxes is not None and len(vres.boxes) > 0:
-                    xyxy = vres.boxes.xyxy.cpu().numpy().astype(int)
-                    ids = (vres.boxes.id.cpu().numpy().astype(int)
-                           if vres.boxes.id is not None else [None] * len(xyxy))
-                    for b, tid in zip(xyxy, ids):
-                        bikes.append((tuple(b), tid))
-
-                # helmet model only every N frames; reuse last result in between
-                if loops % helmet_stride == 1 or helmet_stride == 1:
-                    hres = helmet_model.predict(frame, conf=conf, imgsz=imgsz, verbose=False)[0]
-                    last_helmet = {"no": [], "yes": []}
-                    if hres.boxes is not None:
-                        for b, c, p in zip(hres.boxes.xyxy.cpu().numpy().astype(int),
-                                           hres.boxes.cls.cpu().numpy().astype(int),
-                                           hres.boxes.conf.cpu().numpy()):
-                            key = "no" if c in no_helmet_ids else "yes"
-                            last_helmet[key].append((tuple(b), float(p)))
-
-                for (x1, y1, x2, y2), p in last_helmet["yes"]:
-                    cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 170, 0), 2)
-                    put_label(annotated, f"HELMET {p:.2f}", x1, max(y1, 20), (0, 140, 0))
-                for (x1, y1, x2, y2), p in last_helmet["no"]:
-                    cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 2)
-                    put_label(annotated, f"NO HELMET {p:.2f}", x1, max(y1, 20), (0, 0, 255))
-
-                for (bx1, by1, bx2, by2), tid in bikes:
-                    is_flagged = tid in flagged
-                    bw, bh = bx2 - bx1, by2 - by1
-                    ex1, ex2 = bx1 - int(0.2 * bw), bx2 + int(0.2 * bw)
-                    ey1 = by1 - int(0.9 * bh)   # rider's head sits above the bike box
-                    for (hx1, hy1, hx2, hy2), p in last_helmet["no"]:
-                        cx, cy = (hx1 + hx2) // 2, (hy1 + hy2) // 2
-                        if ex1 <= cx <= ex2 and ey1 <= cy <= by2:
-                            if tid is not None and tid not in flagged:
-                                flagged.add(tid)
-                                is_flagged = True
-                                new_violation = ("No Helmet", tid, f"confidence={p:.2f}")
-                            break
-                    color = (0, 0, 255) if is_flagged else (255, 160, 0)
-                    cv2.rectangle(annotated, (bx1, by1), (bx2, by2), color, 3 if is_flagged else 2)
-                    put_label(annotated, f"motorcycle #{tid}" + (" VIOLATION" if is_flagged else ""),
-                              bx1, max(by1, 20), color)
-                status_ph.markdown("**Mode:** Helmet detection")
-
-            # --------------------- save violation + live display ---------------
-            if new_violation:
-                vtype, tid, extra = new_violation
-                cv2.rectangle(annotated, (0, 0), (W - 1, H - 1), (0, 0, 255), 6)
-                row, path = save_violation(annotated, vtype, tid, extra)
-                row["path"] = path
-                st.session_state.violations.append(row)
-                render_gallery(gallery_ph, st.session_state.violations)
-
-            frame_ph.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), channels="RGB",
-                           output_format="JPEG", use_container_width=True)
-            metrics_ph.metric("Violations captured", len(st.session_state.violations))
-            if progress is not None and total:
-                progress.progress(min(frame_idx / total, 1.0))
-    finally:
-        # runs also when Streamlit interrupts the script (Stop / any widget click)
-        if reader is not None:
-            reader.stop()
-        cap.release()
-
-    if progress is not None:
-        progress.empty()
-    st.success(f"Finished. {len(st.session_state.violations)} violation(s) captured.")
+    if not start:
+        render_gallery(gallery_ph, st.session_state.violations)
 
 # ----------------------------------------------------------------------------
-# Gallery / log when not running
+# Log
 # ----------------------------------------------------------------------------
-if not start:
-    render_gallery(gallery_ph, st.session_state.violations)
-
 if os.path.exists(LOG_CSV):
     with st.expander("Violation log (CSV)"):
         df = pd.read_csv(LOG_CSV)
