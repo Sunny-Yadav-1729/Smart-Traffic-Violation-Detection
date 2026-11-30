@@ -108,22 +108,6 @@ def put_label(img, text, x, y, color):
     cv2.putText(img, text, (x + 3, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
 
-def save_violation(frame_bgr, vtype, track_id, extra=""):
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    fname = f"{vtype.replace(' ', '_')}_{track_id}_{ts}.jpg"
-    path = os.path.join(VIOLATION_DIR, fname)
-    cv2.imwrite(path, frame_bgr)
-    row = {
-        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "violation": vtype,
-        "track_id": track_id,
-        "details": extra,
-        "image": fname,
-    }
-    pd.DataFrame([row]).to_csv(LOG_CSV, mode="a", header=not os.path.exists(LOG_CSV), index=False)
-    row["path"] = path
-    return row
-
 def crop_box(frame, box, pad=0.15, min_w=240):
     """Crop the violating vehicle (with a little padding) out of the frame."""
     H, W = frame.shape[:2]
@@ -140,6 +124,23 @@ def crop_box(frame, box, pad=0.15, min_w=240):
     return cv2.copyMakeBorder(crop, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=(0, 0, 255))
 
 
+def save_violation(frame_bgr, vtype, track_id, extra=""):
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    fname = f"{vtype.replace(' ', '_')}_{track_id}_{ts}.jpg"
+    path = os.path.join(VIOLATION_DIR, fname)
+    cv2.imwrite(path, frame_bgr)
+    row = {
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "violation": vtype,
+        "track_id": track_id,
+        "details": extra,
+        "image": fname,
+    }
+    pd.DataFrame([row]).to_csv(LOG_CSV, mode="a", header=not os.path.exists(LOG_CSV), index=False)
+    row["path"] = path
+    return row
+
+
 def clear_log(delete_images=False):
     """Delete all records from the violation log (and optionally the screenshots)."""
     if os.path.exists(LOG_CSV):
@@ -152,6 +153,8 @@ def clear_log(delete_images=False):
                 except OSError:
                     pass
     st.session_state.violations = []
+
+
 def render_gallery(container, violations):
     with container.container():
         st.subheader(f"Captured violations ({len(violations)})")
@@ -262,7 +265,8 @@ class Engine:
                     crossed = (pb < line_y <= y2) if self.direction == "Downward" else (pb > line_y >= y2)
                     if crossed and signal == "RED" and tid not in self.flagged:
                         self.flagged.add(tid)
-                        new = ("Red Light Crossing", tid, f"signal=RED, class={cname}", (x1, y1, x2, y2))
+                        new = ("Red Light Crossing", tid, f"signal=RED, class={cname}",
+                               (x1, y1, x2, y2))
                 self.prev_bottom[tid] = y2
 
             with self.lock:
@@ -299,7 +303,7 @@ class Engine:
                     if ex1 <= cx <= ex2 and ey1 <= cy <= by2:
                         self.flagged.add(tid)
                         new = ("No Helmet", tid, f"confidence={p:.2f}",
-                                 (bx1, max(ey1, 0), bx2, by2))   # bike + rider
+                               (bx1, max(ey1, 0), bx2, by2))   # bike + rider
                         break
 
             with self.lock:
@@ -308,7 +312,7 @@ class Engine:
         if new:
             vtype, tid, extra, box = new
             annotated = self.draw(frame, t)
-            shot = crop_box(annotated, box)
+            shot = crop_box(annotated, box)   # only the vehicle, not the whole frame
             self.violations.append(save_violation(shot, vtype, tid, extra))
         return new is not None
 
@@ -350,6 +354,40 @@ class Engine:
                 cv2.rectangle(out, (x1, y1), (x2, y2), col, 3 if fl else 2)
                 put_label(out, f"motorcycle #{tid}" + (" VIOLATION" if fl else ""), x1, max(y1, 20), col)
         return out
+
+
+# ----------------------------------------------------------------------------
+# Async detector for file playback: detection runs in a background thread on
+# the newest frame only, so the video loop never waits for YOLO.
+# ----------------------------------------------------------------------------
+class AsyncDetector:
+    def __init__(self, engine):
+        self.engine = engine
+        self.latest = None
+        self.lock = threading.Lock()
+        self.stop = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def submit(self, frame, t):
+        with self.lock:
+            self.latest = (frame.copy(), t)
+
+    def _run(self):
+        while not self.stop:
+            with self.lock:
+                item, self.latest = self.latest, None
+            if item is None:
+                time.sleep(0.005)
+                continue
+            try:
+                self.engine.detect(*item)
+            except Exception as e:
+                print("detect error:", e)
+
+    def close(self):
+        self.stop = True
+        self.thread.join(timeout=3)
 
 
 # ----------------------------------------------------------------------------
@@ -416,10 +454,10 @@ with st.sidebar:
     st.header("Performance")
     conf = st.slider("Confidence", 0.15, 0.90, 0.35, 0.05)
     imgsz = st.select_slider("Inference size (smaller = faster)", options=[320, 416, 480, 640], value=480)
-    stride = 2
+    realtime = True
     if source != SRC_LIVE:
-        stride = st.slider("Analyse every Nth frame", 1, 4, 2,
-                           help="Higher = faster analysis. The output video still keeps every frame.")
+        realtime = st.checkbox("Play in real time (smooth)", value=True,
+                               help="Off = process as fast as possible.")
 
     signal_mode, stop_pct, direction, red_secs, green_secs = "Auto", 0.60, "Downward", 10, 10
     if detect_mode == MODE_RED:
@@ -444,8 +482,6 @@ def make_engine():
                   stop_pct, direction, red_secs, green_secs)
 
 
-gallery_ph = st.empty()
-
 # =============================== LIVE MODE ===================================
 if source == SRC_LIVE:
     if not WEBRTC_OK:
@@ -459,6 +495,7 @@ if source == SRC_LIVE:
         rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
         async_processing=True,
     )
+    gallery_ph = st.empty()          # screenshots appear below the video
     if ctx.video_processor is not None:
         proc = ctx.video_processor
         if proc.engine is None or proc.engine.mode != detect_mode:
@@ -506,6 +543,7 @@ else:
     progress_ph = st.empty()
     preview_ph = st.empty()
     result_ph = st.container()
+    gallery_ph = st.empty()          # screenshots appear below the video
 
     if start and ready:
         engine = make_engine()
@@ -529,8 +567,11 @@ else:
         t_start = time.time()
         idx, shown = 0, 0
 
+        det = AsyncDetector(engine)
+        frame_dt = 1.0 / fps
         try:
             while True:
+                t_loop = time.time()
                 ok, frame = cap.read()
                 if not ok:
                     break
@@ -539,9 +580,9 @@ else:
                     h, w = frame.shape[:2]
                     writer = cv2.VideoWriter(raw_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
                 t = idx / fps
-                if idx % stride == 0:
-                    engine.detect(frame, t)
-                out = engine.draw(frame, t)
+
+                det.submit(frame, t)              # detection runs in background
+                out = engine.draw(frame, t)       # drawing uses the latest results
                 writer.write(out)
                 idx += 1
 
@@ -550,15 +591,27 @@ else:
                     st.session_state.violations = list(engine.violations)
                     render_gallery(gallery_ph, st.session_state.violations)
 
-                if idx % 10 == 0:
-                    preview_ph.image(cv2.cvtColor(out, cv2.COLOR_BGR2RGB), channels="RGB",
-                                     output_format="JPEG", use_container_width=True)
+                behind = (time.time() - t_loop) > frame_dt
+                if not behind or idx % 4 == 0:    # skip display if lagging, never skip the video
+                    prev = out
+                    if prev.shape[1] > 720:
+                        prev = cv2.resize(prev, (720, int(prev.shape[0] * 720 / prev.shape[1])))
+                    preview_ph.image(cv2.cvtColor(prev, cv2.COLOR_BGR2RGB), channels="RGB",
+                                     output_format="JPEG")
+
+                if idx % 15 == 0:
                     speed = idx / max(time.time() - t_start, 1e-6)
                     if total:
                         progress.progress(min(idx / total, 1.0))
-                    status_ph.markdown(f"Analysing frame **{idx}/{total or '?'}**  |  {speed:.1f} frames/s  |  "
+                    status_ph.markdown(f"Frame **{idx}/{total or '?'}**  |  {speed:.1f} fps  |  "
                                        f"violations: **{shown}**")
+
+                if realtime:
+                    wait = frame_dt - (time.time() - t_loop)
+                    if wait > 0:
+                        time.sleep(wait)
         finally:
+            det.close()
             cap.release()
             if writer is not None:
                 writer.release()
@@ -578,6 +631,7 @@ else:
         with open(playable, "rb") as f:
             st.session_state.result_video = f.read()
         st.session_state.violations = list(engine.violations)
+        render_gallery(gallery_ph, st.session_state.violations)
         status_ph.success(f"Done in {time.time() - t_start:.0f}s. "
                           f"{len(engine.violations)} violation(s) captured.")
         shutil.rmtree(work, ignore_errors=True)
@@ -599,5 +653,10 @@ if os.path.exists(LOG_CSV):
     with st.expander("Violation log (CSV)"):
         df = pd.read_csv(LOG_CSV)
         st.dataframe(df, use_container_width=True)
-        st.download_button("Download CSV", df.to_csv(index=False).encode("utf-8"),
+        c1, c2 = st.columns(2)
+        c1.download_button("Download CSV", df.to_csv(index=False).encode("utf-8"),
                            "violation_log.csv", "text/csv")
+        also_img = st.checkbox("Also delete saved screenshots", value=False)
+        if c2.button("🗑 Delete all records", type="secondary"):
+            clear_log(also_img)
+            st.rerun()
