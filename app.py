@@ -124,7 +124,34 @@ def save_violation(frame_bgr, vtype, track_id, extra=""):
     row["path"] = path
     return row
 
+def crop_box(frame, box, pad=0.15, min_w=240):
+    """Crop the violating vehicle (with a little padding) out of the frame."""
+    H, W = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    px, py = int((x2 - x1) * pad), int((y2 - y1) * pad)
+    x1, y1 = max(x1 - px, 0), max(y1 - py, 0)
+    x2, y2 = min(x2 + px, W), min(y2 + py, H)
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0:
+        return frame
+    if crop.shape[1] < min_w:  # upscale tiny crops so they're readable
+        s = min_w / crop.shape[1]
+        crop = cv2.resize(crop, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)
+    return cv2.copyMakeBorder(crop, 4, 4, 4, 4, cv2.BORDER_CONSTANT, value=(0, 0, 255))
 
+
+def clear_log(delete_images=False):
+    """Delete all records from the violation log (and optionally the screenshots)."""
+    if os.path.exists(LOG_CSV):
+        os.remove(LOG_CSV)
+    if delete_images:
+        for f in os.listdir(VIOLATION_DIR):
+            if f.lower().endswith(".jpg"):
+                try:
+                    os.remove(os.path.join(VIOLATION_DIR, f))
+                except OSError:
+                    pass
+    st.session_state.violations = []
 def render_gallery(container, violations):
     with container.container():
         st.subheader(f"Captured violations ({len(violations)})")
@@ -235,7 +262,7 @@ class Engine:
                     crossed = (pb < line_y <= y2) if self.direction == "Downward" else (pb > line_y >= y2)
                     if crossed and signal == "RED" and tid not in self.flagged:
                         self.flagged.add(tid)
-                        new = ("Red Light Crossing", tid, f"signal=RED, class={cname}")
+                        new = ("Red Light Crossing", tid, f"signal=RED, class={cname}", (x1, y1, x2, y2))
                 self.prev_bottom[tid] = y2
 
             with self.lock:
@@ -271,17 +298,18 @@ class Engine:
                     cx, cy = (hx1 + hx2) // 2, (hy1 + hy2) // 2
                     if ex1 <= cx <= ex2 and ey1 <= cy <= by2:
                         self.flagged.add(tid)
-                        new = ("No Helmet", tid, f"confidence={p:.2f}")
+                        new = ("No Helmet", tid, f"confidence={p:.2f}",
+                                 (bx1, max(ey1, 0), bx2, by2))   # bike + rider
                         break
 
             with self.lock:
                 self.bikes, self.helm_yes, self.helm_no = bikes, yes, no
 
         if new:
-            vtype, tid, extra = new
+            vtype, tid, extra, box = new
             annotated = self.draw(frame, t)
-            cv2.rectangle(annotated, (0, 0), (W - 1, H - 1), (0, 0, 255), 6)
-            self.violations.append(save_violation(annotated, vtype, tid, extra))
+            shot = crop_box(annotated, box)
+            self.violations.append(save_violation(shot, vtype, tid, extra))
         return new is not None
 
     # ---- light part -------------------------------------------------------
