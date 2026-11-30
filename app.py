@@ -357,40 +357,6 @@ class Engine:
 
 
 # ----------------------------------------------------------------------------
-# Async detector for file playback: detection runs in a background thread on
-# the newest frame only, so the video loop never waits for YOLO.
-# ----------------------------------------------------------------------------
-class AsyncDetector:
-    def __init__(self, engine):
-        self.engine = engine
-        self.latest = None
-        self.lock = threading.Lock()
-        self.stop = False
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def submit(self, frame, t):
-        with self.lock:
-            self.latest = (frame.copy(), t)
-
-    def _run(self):
-        while not self.stop:
-            with self.lock:
-                item, self.latest = self.latest, None
-            if item is None:
-                time.sleep(0.005)
-                continue
-            try:
-                self.engine.detect(*item)
-            except Exception as e:
-                print("detect error:", e)
-
-    def close(self):
-        self.stop = True
-        self.thread.join(timeout=3)
-
-
-# ----------------------------------------------------------------------------
 # Live processor (WebRTC): smooth video, detection runs in a background thread
 # ----------------------------------------------------------------------------
 class LiveProcessor(VideoProcessorBase):
@@ -454,10 +420,10 @@ with st.sidebar:
     st.header("Performance")
     conf = st.slider("Confidence", 0.15, 0.90, 0.35, 0.05)
     imgsz = st.select_slider("Inference size (smaller = faster)", options=[320, 416, 480, 640], value=480)
-    realtime = True
+    stride = 2
     if source != SRC_LIVE:
-        realtime = st.checkbox("Play in real time (smooth)", value=True,
-                               help="Off = process as fast as possible.")
+        stride = st.slider("Analyse every Nth frame", 1, 4, 2,
+                           help="Higher = faster analysis. The output video still keeps every frame.")
 
     signal_mode, stop_pct, direction, red_secs, green_secs = "Auto", 0.60, "Downward", 10, 10
     if detect_mode == MODE_RED:
@@ -567,11 +533,8 @@ else:
         t_start = time.time()
         idx, shown = 0, 0
 
-        det = AsyncDetector(engine)
-        frame_dt = 1.0 / fps
         try:
             while True:
-                t_loop = time.time()
                 ok, frame = cap.read()
                 if not ok:
                     break
@@ -580,9 +543,9 @@ else:
                     h, w = frame.shape[:2]
                     writer = cv2.VideoWriter(raw_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
                 t = idx / fps
-
-                det.submit(frame, t)              # detection runs in background
-                out = engine.draw(frame, t)       # drawing uses the latest results
+                if idx % stride == 0:
+                    engine.detect(frame, t)
+                out = engine.draw(frame, t)
                 writer.write(out)
                 idx += 1
 
@@ -591,27 +554,15 @@ else:
                     st.session_state.violations = list(engine.violations)
                     render_gallery(gallery_ph, st.session_state.violations)
 
-                behind = (time.time() - t_loop) > frame_dt
-                if not behind or idx % 4 == 0:    # skip display if lagging, never skip the video
-                    prev = out
-                    if prev.shape[1] > 720:
-                        prev = cv2.resize(prev, (720, int(prev.shape[0] * 720 / prev.shape[1])))
-                    preview_ph.image(cv2.cvtColor(prev, cv2.COLOR_BGR2RGB), channels="RGB",
-                                     output_format="JPEG")
-
-                if idx % 15 == 0:
+                if idx % 10 == 0:
+                    preview_ph.image(cv2.cvtColor(out, cv2.COLOR_BGR2RGB), channels="RGB",
+                                     output_format="JPEG", use_container_width=True)
                     speed = idx / max(time.time() - t_start, 1e-6)
                     if total:
                         progress.progress(min(idx / total, 1.0))
-                    status_ph.markdown(f"Frame **{idx}/{total or '?'}**  |  {speed:.1f} fps  |  "
+                    status_ph.markdown(f"Analysing frame **{idx}/{total or '?'}**  |  {speed:.1f} frames/s  |  "
                                        f"violations: **{shown}**")
-
-                if realtime:
-                    wait = frame_dt - (time.time() - t_loop)
-                    if wait > 0:
-                        time.sleep(wait)
         finally:
-            det.close()
             cap.release()
             if writer is not None:
                 writer.release()
