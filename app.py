@@ -29,6 +29,7 @@ VEHICLES = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 MOTORCYCLE = 3
 TRAFFIC_LIGHT = 9
 FONT = cv2.FONT_HERSHEY_SIMPLEX
+DISPLAY_WIDTH = 960            # max width of frames sent to the browser
 
 
 @st.cache_resource
@@ -39,6 +40,25 @@ def load_model(path: str):
 # --------------------------------------------------------------------------
 # Helper functions
 # --------------------------------------------------------------------------
+def show_image(target, img, **kwargs):
+    """Display an image full-width; works on old and new Streamlit versions."""
+    try:
+        target.image(img, width="stretch", **kwargs)
+    except Exception:
+        target.image(img, use_container_width=True, **kwargs)
+
+
+def show_frame(placeholder, frame):
+    """Shrink + JPEG-encode a BGR frame so the browser can keep up."""
+    disp = frame
+    if disp.shape[1] > DISPLAY_WIDTH:
+        scale = DISPLAY_WIDTH / disp.shape[1]
+        disp = cv2.resize(disp, None, fx=scale, fy=scale)
+    ok, buf = cv2.imencode(".jpg", disp, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    if ok:
+        show_image(placeholder, buf.tobytes())
+
+
 def light_color(crop):
     """Return RED / YELLOW / GREEN from a traffic-light crop using HSV colour."""
     if crop.size == 0:
@@ -79,8 +99,8 @@ def render_gallery(placeholder, violations):
         cols = st.columns(4)
         for i, v in enumerate(violations):
             with cols[i % 4]:
-                st.image(v["file"], use_container_width=True,
-                         caption=f"{v['type']} | ID {v['vehicle_id']} | {v['time_sec']}s")
+                show_image(st, v["file"],
+                           caption=f"{v['type']} | ID {v['vehicle_id']} | {v['time_sec']}s")
 
 
 # --------------------------------------------------------------------------
@@ -104,6 +124,7 @@ with st.sidebar:
     skip = st.slider("Process every Nth frame", 1, 5, 2)
 
     st.subheader("🔴 Red light settings")
+    detect_red = st.checkbox("Detect red light violation", True)
     line_pos = st.slider("Stop-line position (% of frame height)", 10, 95, 60)
     crossing_dir = st.radio("Vehicles move", ["Top → Bottom (towards camera)",
                                               "Bottom → Top (away from camera)"])
@@ -115,7 +136,6 @@ with st.sidebar:
         red_sec = st.number_input("Red seconds", 1, 120, 10)
         green_sec = st.number_input("Green seconds", 1, 120, 10)
 
-    detect_red = False
     detect_helmet = st.checkbox("Detect helmet violation", True)
 
 video_source = st.radio("Video source", ["Upload a video", "Try the built-in demo"])
@@ -241,6 +261,61 @@ if start and video_available:
             for hb in hres.boxes:
                 label = hres.names[int(hb.cls[0])].lower()
                 hx1, hy1, hx2, hy2 = map(int, hb.xyxy[0])
+                is_bad = label in no_helmet_set
+                cv2.rectangle(frame, (hx1, hy1), (hx2, hy2),
+                              (0, 0, 255) if is_bad else (255, 128, 0), 2)
+                cv2.putText(frame, label, (hx1, max(15, hy1 - 6)), FONT, 0.5,
+                            (0, 0, 255) if is_bad else (255, 128, 0), 2)
+                if not is_bad:
+                    continue
+                cx, cy = (hx1 + hx2) // 2, (hy1 + hy2) // 2
+                # match the no-helmet head to a tracked motorcycle (box extended upwards for rider)
+                for tid, (bx1, by1, bx2, by2) in bikes:
+                    ext_y1 = by1 - int(0.8 * (by2 - by1))
+                    if bx1 <= cx <= bx2 and ext_y1 <= cy <= by2 and tid not in helmet_done:
+                        helmet_done.add(tid)
+                        box = (min(bx1, hx1), min(by1, hy1), max(bx2, hx2), max(by2, hy2))
+                        path = save_violation(frame, box, "No Helmet", tid)
+                        violations.append({"type": "No Helmet", "vehicle_id": tid,
+                                           "vehicle": "motorcycle", "time_sec": t_sec,
+                                           "file": path})
+                        render_gallery(gallery_ph, violations)
+                        break
+
+        # ---- 4. draw stop line + signal + show frame -------------------------
+        cv2.line(frame, (0, line_y), (frame.shape[1], line_y), (0, 0, 255), 2)
+        sig_col = {"RED": (0, 0, 255), "GREEN": (0, 200, 0), "YELLOW": (0, 255, 255)}.get(signal, (200, 200, 200))
+        cv2.circle(frame, (30, 30), 14, sig_col, -1)
+        cv2.putText(frame, f"Signal: {signal}", (55, 38), FONT, 0.7, sig_col, 2)
+
+        show_frame(video_ph, frame)          # <-- fixed: resized + JPEG-encoded
+        time.sleep(0.01)                     # lets the browser render each frame
+
+        progress.progress(min(frame_no / total, 1.0))
+        status_ph.markdown(f"**Violations so far:** {len(violations)}  |  "
+                           f"Red light: {len(red_done)}  |  No helmet: {len(helmet_done)}")
+
+    cap.release()
+    if temp_video_path is not None:
+        os.unlink(temp_video_path)
+    progress.progress(1.0)
+    st.success("Processing finished ✅")
+
+# --------------------------------------------------------------------------
+# Final results (also shown after reruns, e.g. when clicking download)
+# --------------------------------------------------------------------------
+render_gallery(gallery_ph, st.session_state.violations)
+
+if st.session_state.violations:
+    df = pd.DataFrame(st.session_state.violations)[["type", "vehicle", "vehicle_id", "time_sec", "file"]]
+    st.subheader("📋 Violation Log")
+    try:
+        st.dataframe(df, width="stretch")
+    except Exception:
+        st.dataframe(df, use_container_width=True)
+    st.download_button("⬇️ Download log (CSV)", df.to_csv(index=False).encode(),
+                       "violations_log.csv", "text/csv")
+x1, hy1, hx2, hy2 = map(int, hb.xyxy[0])
                 is_bad = label in no_helmet_set
                 cv2.rectangle(frame, (hx1, hy1), (hx2, hy2),
                               (0, 0, 255) if is_bad else (255, 128, 0), 2)
