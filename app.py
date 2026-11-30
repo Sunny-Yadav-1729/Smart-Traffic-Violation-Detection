@@ -314,6 +314,75 @@ if st.session_state.violations:
     except Exception:
         st.dataframe(df, use_container_width=True)
     st.download_button("⬇️ Download log (CSV)", df.to_csv(index=False).encode(),
+                       "violations_log.csv", "text/csv")
+                  render_gallery(gallery_ph, violations)
+                prev_y[tid] = y2
+                if tid in red_done:
+                    color = (0, 0, 255)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(frame, f"{VEHICLES[cls]} {tid if tid is not None else ''}",
+                        (x1, max(15, y1 - 6)), FONT, 0.5, color, 2)
+
+        # ---- 3. helmet violation ---------------------------------------------
+        if hmodel is not None:
+            hres = hmodel(frame, conf=helmet_conf, verbose=False)[0]
+            bikes = [(t, b) for t, c, b in vehicles if c == MOTORCYCLE and t is not None]
+            for hb in hres.boxes:
+                label = hres.names[int(hb.cls[0])].lower()
+                hx1, hy1, hx2, hy2 = map(int, hb.xyxy[0])
+                is_bad = label in no_helmet_set
+                cv2.rectangle(frame, (hx1, hy1), (hx2, hy2),
+                              (0, 0, 255) if is_bad else (255, 128, 0), 2)
+                cv2.putText(frame, label, (hx1, max(15, hy1 - 6)), FONT, 0.5,
+                            (0, 0, 255) if is_bad else (255, 128, 0), 2)
+                if not is_bad:
+                    continue
+                cx, cy = (hx1 + hx2) // 2, (hy1 + hy2) // 2
+                # match the no-helmet head to a tracked motorcycle (box extended upwards for rider)
+                for tid, (bx1, by1, bx2, by2) in bikes:
+                    ext_y1 = by1 - int(0.8 * (by2 - by1))
+                    if bx1 <= cx <= bx2 and ext_y1 <= cy <= by2 and tid not in helmet_done:
+                        helmet_done.add(tid)
+                        box = (min(bx1, hx1), min(by1, hy1), max(bx2, hx2), max(by2, hy2))
+                        path = save_violation(frame, box, "No Helmet", tid)
+                        violations.append({"type": "No Helmet", "vehicle_id": tid,
+                                           "vehicle": "motorcycle", "time_sec": t_sec,
+                                           "file": path})
+                        render_gallery(gallery_ph, violations)
+                        break
+
+        # ---- 4. draw stop line + signal + show frame -------------------------
+        cv2.line(frame, (0, line_y), (frame.shape[1], line_y), (0, 0, 255), 2)
+        sig_col = {"RED": (0, 0, 255), "GREEN": (0, 200, 0), "YELLOW": (0, 255, 255)}.get(signal, (200, 200, 200))
+        cv2.circle(frame, (30, 30), 14, sig_col, -1)
+        cv2.putText(frame, f"Signal: {signal}", (55, 38), FONT, 0.7, sig_col, 2)
+
+        show_frame(video_ph, frame)          # resized + JPEG-encoded
+        time.sleep(0.01)                     # lets the browser render each frame
+
+        progress.progress(min(frame_no / total, 1.0))
+        status_ph.markdown(f"**Violations so far:** {len(violations)}  |  "
+                           f"Red light: {len(red_done)}  |  No helmet: {len(helmet_done)}")
+
+    cap.release()
+    if temp_video_path is not None:
+        os.unlink(temp_video_path)
+    progress.progress(1.0)
+    st.success("Processing finished ✅")
+
+# --------------------------------------------------------------------------
+# Final results (also shown after reruns, e.g. when clicking download)
+# --------------------------------------------------------------------------
+render_gallery(gallery_ph, st.session_state.violations)
+
+if st.session_state.violations:
+    df = pd.DataFrame(st.session_state.violations)[["type", "vehicle", "vehicle_id", "time_sec", "file"]]
+    st.subheader("📋 Violation Log")
+    try:
+        st.dataframe(df, width="stretch")
+    except Exception:
+        st.dataframe(df, use_container_width=True)
+    st.download_button("⬇️ Download log (CSV)", df.to_csv(index=False).encode(),
                        "violations_log.csv", "text/csv")                  render_gallery(gallery_ph, violations)
                 prev_y[tid] = y2
                 if tid in red_done:
